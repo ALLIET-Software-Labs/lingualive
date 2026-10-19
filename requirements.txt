@@ -1,0 +1,10 @@
+PySide6-Essentials>=6.6
+faster-whisper>=1.1.0
+sounddevice>=0.5
+soundcard>=0.4
+soxr>=0.5
+numpy>=1.26
+pynput>=1.7
+nvidia-cublas-cu12; sys_platform == 'win32'
+nvidia-cudnn-cu12; sys_platform == 'win32'
+pytest>=8

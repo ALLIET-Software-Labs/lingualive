@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lingualive"
+version = "0.1.0"
+description = "Live English subtitles for speech in other languages. Local, offline, and private."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "LinguaLive contributors" }]
+dependencies = [
+    "PySide6-Essentials>=6.6",
+    "faster-whisper>=1.1.0",
+    "sounddevice>=0.5",
+    "soundcard>=0.4",
+    "soxr>=0.5",
+    "numpy>=1.26",
+    "pynput>=1.7",
+    "nvidia-cublas-cu12; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+lingualive = "lingualive.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
