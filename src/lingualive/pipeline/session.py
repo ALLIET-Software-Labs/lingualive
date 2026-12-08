@@ -25,6 +25,13 @@ from lingualive.pipeline.types import CaptionUpdate, Transcript, Word
 from lingualive.pipeline.vad import EnergyVad
 
 
+# A single one of these is not enough to decide two guesses are the same stretch.
+_SHORT_JOIN_WORDS = {
+    "a", "an", "the", "and", "or", "but", "to", "of", "in", "on", "for",
+    "you", "i", "it", "is", "be", "that", "this", "so", "we", "they",
+}
+
+
 class LiveSession:
     def __init__(
         self,
@@ -60,7 +67,11 @@ class LiveSession:
         # How far into the buffer the words on screen already cover.
         # Audio before this stays out of the next read only after it was shown.
         self._shown_until = 0.0
+        self._fresh_tail = False
         self._pending_norms: list[str] | None = None
+        # Empty decodes in a row. While this is above zero the next read keeps
+        # the whole unshown stretch, so a quiet first guess cannot drop words.
+        self._empty_streak = 0
 
     def add_audio(self, samples: np.ndarray) -> None:
         incoming = self._gain.apply(samples)
@@ -121,25 +132,36 @@ class LiveSession:
         # moment the buffer was cut, so the line updated then and not during speech.
         self._maybe_trim()
         self.new_since_infer = 0
-        # A fixed tail of the last 0.8s threw away words the model had not
-        # emitted yet. Re-read from just before the last word on screen
-        # through everything said since, so a missed word is still in the audio.
-        overlap = int(0.7 * self.sample_rate)
-        start = int(self._shown_until * self.sample_rate) - overlap
+        # Whisper pads every clip to 30 seconds, so a 0.8s slice takes the same
+        # GPU time as the whole buffer and simply returns fewer words. Those
+        # missing words then show up only when the sentence is already over.
+        # Keep the recent audio until the model has had a chance to say it.
+        cap = int(self.max_buffer_s * self.sample_rate)
+        start = self.pcm.size - cap
         if start < 0:
             start = 0
-        floor = int(1.2 * self.sample_rate)
-        if self.pcm.size >= floor and self.pcm.size - start < floor:
-            start = self.pcm.size - floor
-        cap = int(self.max_buffer_s * self.sample_rate)
-        if self.pcm.size - start > cap:
-            start = self.pcm.size - cap
         self._infer_offset = start / self.sample_rate
+        slice_s = (self.pcm.size - start) / self.sample_rate
+        self._fresh_tail = slice_s <= 0.9
         return self.pcm[start:].copy()
 
     def suppress_partials(self, seconds: float) -> None:
         self.suppress_until_new = int(seconds * self.sample_rate)
         self.new_since_infer = 0
+
+    def recognition_language(self) -> str | None:
+        """Language to pass into the next decode, once a guess is strong enough.
+
+        English is the one that must be pinned early. The translate task holds
+        a sentence; transcribe writes the words as they are recognized.
+        """
+        if self.sticky_language:
+            return self.sticky_language
+        if self.display_language == "en" and self.language_probability >= 0.5:
+            return "en"
+        if self.display_language and self.language_probability >= 0.8:
+            return self.display_language
+        return None
 
     def prompt_text(self) -> str | None:
         """No caption prompt. Those words are not in this audio, and the model repeats them instead of the words being said."""
@@ -152,10 +174,11 @@ class LiveSession:
             for word in transcript.words:
                 word.start += offset
                 word.end += offset
-        if not transcript.discarded and transcript.language:
-            if transcript.language_probability >= self.language_probability:
-                self.display_language = transcript.language
-                self.language_probability = transcript.language_probability
+        # An empty decode still names the language. Remember it, or English
+        # stays on the translate task and the next seconds come back blank.
+        if transcript.language and transcript.language_probability >= self.language_probability:
+            self.display_language = transcript.language
+            self.language_probability = transcript.language_probability
             audio_s = self.pcm.size / self.sample_rate
             if transcript.language_probability >= 0.75 and audio_s >= 1.0:
                 self.sticky_language = transcript.language
@@ -163,12 +186,14 @@ class LiveSession:
                 self.locked_language is None
                 and transcript.language_probability >= 0.8
                 and audio_s >= 1.5
+                and not transcript.discarded
             ):
                 self.locked_language = transcript.language
 
         if transcript.discarded:
+            self._empty_streak += 1
             if final:
-                return self._finish(self.history + self.committed)
+                return self._finish_current()
             update = self._update(False)
             self._maybe_trim()
             return update
@@ -180,14 +205,16 @@ class LiveSession:
         if is_doubtful_phrase(words, transcript.no_speech_prob):
             words = []
         if not words:
+            self._empty_streak += 1
             if final:
-                return self._finish(self.committed)
+                return self._finish_current()
             update = self._update(False)
             self._maybe_trim()
             return update
+        self._empty_streak = 0
         norms = [normalize_token(word.text) for word in words]
         committed_norms = [normalize_token(word.text) for word in self.committed]
-        shown_before = len(self.committed) + len(self.provisional)
+        committed_before = len(self.committed)
 
         # A word stays spelled the way it first appeared. Later passes may only
         # add new words at the end, so the line the reader is on does not move.
@@ -201,17 +228,19 @@ class LiveSession:
                 self._pending_norms = None
             elif self._accept_repeated_tail(words, final=final):
                 pass
+            elif self._append_unjoined(words, final=final):
+                pass
             elif final:
-                self._advance_shown(shown_before)
-                return self._finish(self.committed)
+                self._advance_shown(committed_before)
+                return self._finish_current()
         else:
             self._extend_locked(words, final=final)
             self.prev_norms = [normalize_token(word.text) for word in self.committed + self.provisional]
             self._pending_norms = None
-        self._advance_shown(shown_before)
+        self._advance_shown(committed_before)
 
         if final:
-            return self._finish(self.committed)
+            return self._finish_current()
 
         visible = self.history + self.committed + self.provisional
         if is_standalone_hallucination(visible):
@@ -240,6 +269,10 @@ class LiveSession:
         limit = min(len(locked), len(tokens), 8)
         for size in range(limit, 0, -1):
             suffix = locked[-size:]
+            # One tiny word such as "you" shows up in almost every line.
+            # Joining on it cuts off the words that came before it.
+            if size == 1 and suffix[0] in _SHORT_JOIN_WORDS:
+                continue
             for start in range(len(tokens) - size + 1):
                 if tokens[start : start + size] != suffix:
                     continue
@@ -276,6 +309,40 @@ class LiveSession:
         agreed = _take_token_range(words, start, end)
         return self._append_novel(agreed, final=final)
 
+    def _append_unjoined(self, words: list[Word], *, final: bool) -> bool:
+        """Add a new phrase on this pass.
+
+        Only a copy of the ending already on screen is skipped. Cutting at any
+        repeated word such as "you" was dropping the rest of the sentence.
+        """
+        incoming = [word for word in words if normalize_token(word.text)]
+        if len(incoming) < 3:
+            return False
+        return self._append_novel(incoming, final=final)
+
+    def _preview_fresh_tail(self, words: list[Word]) -> bool:
+        """Show this pass now. The next pass locks the words that stay.
+
+        Waiting for a second agreeing pass is what held a whole clause and then
+        printed it at once. The overlay can replace this tail if the next
+        guess is different, so a one-off rephrase does not stick.
+        """
+        incoming = [word for word in words if normalize_token(word.text)]
+        if not incoming:
+            return False
+        locked = [normalize_token(word.text) for word in self.committed if normalize_token(word.text)]
+        tokens = [normalize_token(word.text) for word in incoming]
+        start = 0
+        for size in range(min(len(locked), len(tokens)), 0, -1):
+            if locked[-size:] == tokens[:size]:
+                start = size
+                break
+        tail = incoming[start:]
+        if not tail:
+            return False
+        self.provisional = [_clone(word) for word in tail[:8]]
+        return True
+
     def _append_novel(self, words: list[Word], *, final: bool) -> bool:
         locked = [
             normalize_token(word.text)
@@ -298,14 +365,12 @@ class LiveSession:
         self.prev_norms = [normalize_token(word.text) for word in self.committed + self.provisional]
         return True
 
-    def _advance_shown(self, shown_before: int) -> None:
-        added = len(self.committed) + len(self.provisional) - shown_before
+    def _advance_shown(self, committed_before: int) -> None:
+        added = len(self.committed) - committed_before
         if added <= 0 or self.pcm.size == 0:
             return
         duration = self.pcm.size / self.sample_rate
-        # Stay behind the audio. Advancing by the whole slice marked words
-        # as shown when the model had only said one of them.
-        self._shown_until = min(duration, self._shown_until + added * 0.28)
+        self._shown_until = min(duration, self._shown_until + added * 0.32)
 
     def _extend_locked(self, words: list[Word], *, final: bool) -> None:
         """Append words. Keep any spelling already on screen, and leave only the last word open."""
@@ -345,6 +410,14 @@ class LiveSession:
                 self.committed.append(_clone(shown))
             else:
                 self.committed.append(_clone(word))
+
+    def _finish_current(self) -> CaptionUpdate:
+        """Lock the open tail, then close. A pause used to drop those words."""
+        if self.provisional:
+            combined = list(self.committed) + list(self.provisional)
+            self._lock_through(combined, len(combined))
+            self.provisional = []
+        return self._finish(self.history + self.committed)
 
     def _finish(self, words: list[Word]) -> CaptionUpdate:
         words = drop_repeated_loop(list(words))
@@ -480,7 +553,9 @@ class LiveSession:
         self.language_probability = 0.0
         self._quiet_samples = 0
         self._shown_until = 0.0
+        self._fresh_tail = False
         self._pending_norms = None
+        self._empty_streak = 0
         self.vad.reset_counts()
 
 

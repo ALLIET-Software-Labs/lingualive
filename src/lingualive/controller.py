@@ -123,21 +123,24 @@ class Controller(QObject):
                 audio = session.begin_inference()
                 started = time.perf_counter()
                 user_language = None if settings.language == "auto" else settings.language
+                spoken = user_language or session.recognition_language()
                 transcript = engine.transcribe(
                     audio,
-                    language=user_language or session.sticky_language,
+                    language=spoken,
                     prompt=session.prompt_text(),
                 )
                 elapsed = time.perf_counter() - started
                 update = session.apply(transcript, final=kind == "final")
                 log.info(
-                    "infer kind=%s device=%s audio=%.2fs elapsed=%.0fms words=%d lang=%s",
+                    "infer kind=%s device=%s audio=%.2fs elapsed=%.0fms words=%d lang=%s silence=%.2f task=%s",
                     kind,
                     engine.device,
                     audio.size / 16_000,
                     elapsed * 1000,
                     len(transcript.words),
                     transcript.language,
+                    transcript.no_speech_prob,
+                    "transcribe" if spoken == "en" else "translate",
                 )
                 self._publish(update)
         except Exception as exc:

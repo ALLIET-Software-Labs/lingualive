@@ -4,7 +4,7 @@ import numpy as np
 
 from lingualive.audio.mix import StreamMixer
 from lingualive.audio.resample import prepare_audio, resample, to_mono
-from lingualive.pipeline.asr import token_budget, weights_are_present, words_from_text
+from lingualive.pipeline.asr import clip_segment_span, speech_task, token_budget, weights_are_present, words_from_text
 
 
 def test_stereo_downmix_and_resample():
@@ -53,7 +53,7 @@ def test_weights_are_present_requires_a_real_snapshot(tmp_path: Path):
 
 
 def test_two_seconds_of_audio_cannot_grow_a_paragraph():
-    assert token_budget(2.0) <= 32
+    assert token_budget(2.0) <= 48
     assert token_budget(1.6) < token_budget(2.0)
     assert token_budget(0.2) >= 16
 
@@ -63,3 +63,15 @@ def test_words_from_text_spreads_across_the_segment():
     assert [word.text.strip() for word in words] == ["Let's", "do", "this."]
     assert words[0].start == 0.0
     assert words[-1].end == 1.2
+
+
+def test_english_is_transcribed_and_other_languages_are_translated():
+    assert speech_task("en") == "transcribe"
+    assert speech_task("EN") == "transcribe"
+    assert speech_task("hi") == "translate"
+    assert speech_task(None) == "translate"
+
+
+def test_a_padded_segment_is_clipped_to_the_real_audio():
+    assert clip_segment_span(0.0, 30.0, 1.2) == (0.0, 1.2)
+    assert clip_segment_span(0.2, 0.8, 1.2) == (0.2, 0.8)

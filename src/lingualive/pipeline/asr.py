@@ -1,6 +1,6 @@
 """Local Whisper speech translation via faster-whisper.
 
-One model both recognizes speech and writes English (``task='translate'``).
+One model writes English. English speech is transcribed; every other language is translated.
 Nothing here sends audio off the machine. Model files are downloaded only
 when the user asks, into the LinguaLive cache.
 """
@@ -17,7 +17,7 @@ import numpy as np
 from lingualive.audio.resample import prepare_audio
 from lingualive.config import PRESETS, Preset
 from lingualive.paths import configure_environment, models_dir
-from lingualive.pipeline.agreement import is_doubtful_phrase, strip_phantom_words
+from lingualive.pipeline.agreement import is_doubtful_phrase, phrase_is_live, strip_phantom_words
 from lingualive.pipeline.types import Transcript, Word
 
 log = logging.getLogger(__name__)
@@ -26,29 +26,45 @@ configure_environment()
 
 
 def register_cuda_libraries() -> None:
-    """Make pip-installed CUDA libraries visible to CTranslate2 on Windows.
+    """Make the CUDA libraries visible to CTranslate2 on Windows.
 
-    The NVIDIA driver is not enough. faster-whisper's Windows build looks for
-    the CUDA 12 runtime, which ships in the ``nvidia-cublas-cu12`` and
-    ``nvidia-cudnn-cu12`` packages rather than on PATH.
+    The NVIDIA driver is not enough. The CUDA 12 runtime ships in the
+    nvidia-cublas and nvidia-cudnn packages. A packaged app keeps those
+    DLLs beside the program instead of on PATH.
     """
     if sys.platform != "win32":
         return
     import importlib.util
 
+    directories: list[Path] = []
     for package in ("nvidia.cublas", "nvidia.cudnn"):
         spec = importlib.util.find_spec(package)
         if spec is None or not spec.submodule_search_locations:
             continue
         for location in spec.submodule_search_locations:
-            bin_dir = Path(location) / "bin"
-            if not bin_dir.is_dir():
-                continue
-            try:
-                os.add_dll_directory(str(bin_dir))
-            except (AttributeError, OSError) as exc:
-                log.info("could not add DLL directory %s: %s", bin_dir, exc)
-            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+            directories.append(Path(location) / "bin")
+    roots = [Path(sys.executable).resolve().parent]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    for root in roots:
+        directories.append(root)
+        nvidia = root / "nvidia"
+        if nvidia.is_dir():
+            directories.extend(path for path in nvidia.glob("*/bin") if path.is_dir())
+    seen: set[str] = set()
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        key = str(directory)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            os.add_dll_directory(key)
+        except (AttributeError, OSError) as exc:
+            log.info("could not add DLL directory %s: %s", directory, exc)
+        os.environ["PATH"] = key + os.pathsep + os.environ.get("PATH", "")
 
 
 class SpeechEngine:
@@ -101,10 +117,14 @@ class SpeechEngine:
         # Word timestamps run a second alignment pass and roughly double the wait.
         # Segment text is enough for live captions; times are spread across the segment
         # so the buffer can still be trimmed.
+        # English is recognized as it is spoken. Translate waits until it can
+        # write a finished English sentence, which is why a whole line arrived at once.
+        task = speech_task(language)
+        audio_s = samples.size / 16_000
         segments, info = self._model.transcribe(
             samples,
             language=language,
-            task="translate",
+            task=task,
             beam_size=self.beam_size,
             best_of=1,
             patience=1.0,
@@ -112,22 +132,43 @@ class SpeechEngine:
             condition_on_previous_text=False,
             initial_prompt=prompt,
             word_timestamps=False,
-            vad_filter=False,
-            # Timestamp tokens let a short clip emit the same line over and over
-            # for seconds. Text-only sampling finishes one pass and moves on.
-            without_timestamps=True,
-            max_new_tokens=token_budget(samples.size / 16_000),
-            no_speech_threshold=0.9,
+            # Silence in the clip makes the model emit one word and stop.
+            # Keep the speech, with a little pad so a soft word is not cut off.
+            vad_filter=True,
+            vad_parameters={
+                "threshold": 0.35,
+                "min_speech_duration_ms": 120,
+                "min_silence_duration_ms": 300,
+                "speech_pad_ms": 160,
+            },
+            # Text-only sampling ends after the first sure word, so a 2s clip
+            # came back as one word and the caption fell a sentence behind.
+            # Timestamp tokens walk the rest of this clip. The loop guard below
+            # stops the same line from being written again.
+            without_timestamps=False,
+            max_new_tokens=token_budget(audio_s),
+            # The library would otherwise throw the segment away when a short,
+            # padded clip looks like silence. We decide that from the text.
+            no_speech_threshold=None,
             compression_ratio_threshold=2.4,
             log_prob_threshold=-1.0,
         )
         words: list[Word] = []
         kept_any = False
         heard_speech = 0.0
+        seen_text: set[str] = set()
+        word_cap = max(16, int(audio_s * 8) + 6)
         for segment in segments:
             no_speech = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
             text = (segment.text or "").strip()
-            if no_speech >= 0.95 or not text:
+            if not text:
+                continue
+            if text in seen_text:
+                break
+            seen_text.add(text)
+            # A 30-second padded clip often scores as "no speech" while the
+            # words are real. Keep a phrase. Drop only a tiny fragment.
+            if no_speech >= 0.98 and len(text.split()) < 3:
                 continue
             segment_words = getattr(segment, "words", None) or []
             if segment_words:
@@ -137,12 +178,15 @@ class SpeechEngine:
                     if (getattr(token, "word", "") or "").strip()
                 ]
             else:
-                built = words_from_text(text, float(segment.start), float(segment.end))
-            if is_doubtful_phrase(built, no_speech):
+                start, end = clip_segment_span(float(segment.start), float(segment.end), audio_s)
+                built = words_from_text(text, start, end)
+            if is_doubtful_phrase(built, no_speech) or not phrase_is_live(built, no_speech):
                 continue
             kept_any = True
             heard_speech = max(heard_speech, no_speech)
             words.extend(built)
+            if len(words) >= word_cap:
+                break
         words = strip_phantom_words(words)
         language_code = getattr(info, "language", None)
         probability = float(getattr(info, "language_probability", 0.0) or 0.0)
@@ -211,13 +255,36 @@ def model_is_downloaded(model_name: str) -> bool:
         return False
 
 
+def speech_task(language: str | None) -> str:
+    """English is recognized directly. Every other language is translated into English."""
+    if (language or "").lower() == "en":
+        return "transcribe"
+    return "translate"
+
+
+def clip_segment_span(start: float, end: float, audio_seconds: float) -> tuple[float, float]:
+    """Keep word times inside the audio that was actually sent.
+
+    Whisper pads every clip to 30 seconds. A two-word line then looks like it
+    covers half a minute, and the live window will not move on.
+    """
+    audio_seconds = max(audio_seconds, 0.0)
+    start = max(0.0, start)
+    end = max(start, end)
+    if audio_seconds <= 0:
+        return start, end
+    if end - start > audio_seconds + 0.05 or start >= audio_seconds:
+        return 0.0, audio_seconds
+    return start, min(end, audio_seconds)
+
+
 def token_budget(audio_seconds: float) -> int:
-    """Keep one decode to about the words that fit in this audio.
+    """Enough tokens for the words in this clip, including timestamp tokens.
 
     Without a cap, a repetition loop writes a paragraph and the caption
     appears only after that loop finishes.
     """
-    return max(16, int(max(audio_seconds, 0.0) * 8) + 8)
+    return min(48, max(32, int(max(audio_seconds, 0.0) * 8) + 24))
 
 
 def words_from_text(text: str, start: float, end: float) -> list[Word]:

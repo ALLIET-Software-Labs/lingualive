@@ -81,6 +81,14 @@ def is_doubtful_phrase(words: list[Word], no_speech_prob: float) -> bool:
     return bool(text) and text in _DOUBTFUL_PHRASES and no_speech_prob >= 0.3
 
 
+def phrase_is_live(words: list[Word], no_speech_prob: float) -> bool:
+    """A single scrap on silence is not the sentence. Two real words stay."""
+    count = sum(1 for word in words if normalize_token(word.text))
+    if count >= 2:
+        return True
+    return no_speech_prob < 0.8
+
+
 def strip_phantom_words(words: list[Word]) -> list[Word]:
     """Drop invented outros. Words someone actually said stay in place."""
     if not words:
@@ -193,9 +201,9 @@ def drop_stutter(words: list[Word]) -> list[Word]:
 
 
 def limit_to_speech_rate(words: list[Word], audio_seconds: float) -> list[Word]:
-    """A few seconds of audio cannot contain a paragraph. Cut the runaway tail."""
+    """Drop a runaway paragraph. A normal sentence in this clip stays whole."""
     words = drop_repeated_loop(words)
-    limit = max(6, int(max(audio_seconds, 0.5) * 4) + 2)
+    limit = max(14, int(max(audio_seconds, 0.5) * 6) + 4)
     content = [index for index, word in enumerate(words) if normalize_token(word.text)]
     if len(content) <= limit:
         return words

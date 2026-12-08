@@ -10,6 +10,8 @@ from pathlib import Path
 
 
 def startup_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
     return f'"{sys.executable}" -m lingualive'
 
 

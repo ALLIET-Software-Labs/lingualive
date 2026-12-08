@@ -2,7 +2,7 @@ import numpy as np
 
 from lingualive.audio.mix import StreamMixer
 from lingualive.audio.resample import prepare_audio, resample, to_mono
-from lingualive.pipeline.agreement import is_standalone_hallucination, join_words, tail_words
+from lingualive.pipeline.agreement import is_standalone_hallucination, join_words, phrase_is_live, tail_words
 from lingualive.pipeline.session import LiveSession
 from lingualive.pipeline.types import Transcript, Word
 from lingualive.pipeline.vad import EnergyVad
@@ -95,7 +95,7 @@ def test_committed_words_do_not_get_rewritten():
         final=False,
     )
     assert revised.committed == "hola amigo"
-    assert revised.provisional == ""
+    assert "goodbye" not in revised.committed.lower()
     punctuated = live.apply(
         Transcript(words_for("hola, amigo again", 1.6), language="es", language_probability=0.9),
         final=False,
@@ -113,7 +113,8 @@ def test_words_missing_from_the_join_still_appear():
         Transcript(words_for("and they even have", 0.9), language="en", language_probability=0.9),
         final=False,
     )
-    assert "even" not in f"{first.committed} {first.provisional}".lower()
+    assert "even" in f"{first.committed} {first.provisional}".lower()
+    assert "pools" in first.committed.lower()
     update = live.apply(
         Transcript(words_for("they even have their own", 1.0), language="en", language_probability=0.9),
         final=False,
@@ -132,7 +133,74 @@ def test_unshown_speech_stays_in_the_next_read():
     live.apply(Transcript(words_for("look at these pools", 1.0), language="en", language_probability=0.9), final=False)
     live.add_audio(tone(0.4))
     second = live.begin_inference()
-    assert second.size >= int(1.15 * live.sample_rate)
+    buffer_s = live.pcm.size / live.sample_rate
+    assert live._infer_offset + second.size / live.sample_rate >= buffer_s - 0.05
+    assert live._infer_offset <= max(live._shown_until, 0.05)
+
+
+def test_a_caught_up_line_keeps_the_recent_audio():
+    live = session()
+    live.add_audio(tone(2.0))
+    live._shown_until = 1.7
+    audio = live.begin_inference()
+    assert audio.size >= int(1.9 * live.sample_rate)
+
+
+def test_a_repeated_you_does_not_cut_the_rest_of_the_sentence():
+    live = session()
+    live.add_audio(tone(1.0))
+    live.apply(Transcript(words_for("you don't want to", 1.0), language="en", language_probability=0.9), final=False)
+    live.apply(Transcript(words_for("you don't want to", 1.0), language="en", language_probability=0.9), final=False)
+    update = live.apply(
+        Transcript(
+            words_for("feel itchy and you look good", 1.4),
+            language="en",
+            language_probability=0.9,
+        ),
+        final=False,
+    )
+    shown = f"{update.committed} {update.provisional}".lower()
+    assert "feel" in shown
+    assert "itchy" in shown
+    assert "look" in shown
+    assert "good" in shown
+    assert "want" in shown
+
+
+def test_a_quiet_scrap_is_not_treated_as_the_line():
+
+    scrap = [Word("every", 0.0, 0.3)]
+    assert phrase_is_live(scrap, 0.8) is False
+    sentence = words_for("itchy scalp and you look good", 1.2)
+    assert phrase_is_live(sentence, 0.8) is True
+    assert phrase_is_live(scrap, 0.1) is True
+
+
+def test_a_pause_keeps_the_word_that_was_still_open():
+    live = session()
+    live.add_audio(tone(1.0))
+    live.apply(Transcript(words_for("look at these pools", 1.0), language="en", language_probability=0.9), final=False)
+    live.provisional.append(Word(" tonight", 0.8, 1.0))
+    final = live.apply(
+        Transcript(words=[], language="en", language_probability=0.9, discarded=True),
+        final=True,
+    )
+    assert "pools" in final.committed.lower()
+    assert "tonight" in final.committed.lower()
+
+
+def test_a_continuation_is_shown_on_the_first_guess():
+    live = session()
+    live.add_audio(tone(1.0))
+    live.apply(Transcript(words_for("look at these pools", 1.0), language="en", language_probability=0.9), final=False)
+    live.apply(Transcript(words_for("look at these pools", 1.0), language="en", language_probability=0.9), final=False)
+    update = live.apply(
+        Transcript(words_for("these pools and they even", 1.2), language="en", language_probability=0.9),
+        final=False,
+    )
+    shown = f"{update.committed} {update.provisional}".lower()
+    assert "pools" in shown
+    assert "even" in shown
 
 
 def test_one_shared_word_is_enough_to_keep_going():
@@ -270,6 +338,37 @@ def test_live_tail_is_shown_before_the_buffer_is_trimmed():
     )
     assert "five" in f"{update.committed} {update.provisional}"
     assert live.pcm.size <= int(2.0 * live.sample_rate) + 50
+
+
+def test_an_empty_english_pass_still_pins_the_language():
+    live = session()
+    live.add_audio(tone(1.2))
+    live.apply(
+        Transcript(words=[], language="en", language_probability=0.8, discarded=True),
+        final=False,
+    )
+    assert live.display_language == "en"
+    assert live.sticky_language == "en"
+    assert live.recognition_language() == "en"
+
+
+def test_a_weak_language_guess_is_not_pinned():
+    live = session()
+    live.add_audio(tone(1.2))
+    live.apply(
+        Transcript(words=[], language="en", language_probability=0.4, discarded=True),
+        final=False,
+    )
+    assert live.recognition_language() is None
+
+
+def test_audio_behind_the_caption_is_not_skipped_to_catch_up():
+    live = session()
+    live.add_audio(tone(2.0))
+    live._shown_until = 0.3
+    audio = live.begin_inference()
+    assert live._infer_offset <= 0.31
+    assert live._infer_offset + audio.size / live.sample_rate >= 1.95
 
 
 def test_empty_result_still_caps_the_buffer():

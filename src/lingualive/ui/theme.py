@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
 
@@ -44,7 +47,25 @@ def apply_palette(app) -> None:
     app.setPalette(palette)
 
 
+def branded_icon_path() -> Path | None:
+    """The app icon, from the install bundle or the project assets folder."""
+    candidates: list[Path] = []
+    bundled = getattr(sys, "_MEIPASS", None)
+    if bundled:
+        candidates.append(Path(bundled) / "assets" / "lingualive-icon.jpg")
+    candidates.append(Path(__file__).resolve().parents[3] / "assets" / "lingualive-icon.jpg")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def app_icon(size: int = 64, listening: bool = False) -> QIcon:
+    icon_path = branded_icon_path()
+    if icon_path is not None:
+        pixmap = QPixmap(str(icon_path))
+        if not pixmap.isNull():
+            return QIcon(pixmap.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)

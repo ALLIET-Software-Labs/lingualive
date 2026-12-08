@@ -492,9 +492,22 @@ class SettingsWindow(QWidget):
         self.model_status.setWordWrap(True)
         self.download_button = QPushButton("Download model")
         self.download_button.setObjectName("primaryButton")
-        self.download_button.clicked.connect(self._download)
+        self.download_button.clicked.connect(lambda: self._download(None))
+        self.other_downloads = QWidget()
+        other_layout = QHBoxLayout(self.other_downloads)
+        other_layout.setContentsMargins(0, 0, 0, 0)
+        other_layout.setSpacing(8)
+        self.other_download_buttons: dict[str, QPushButton] = {}
+        for preset in PRESETS.values():
+            button = QPushButton(f"Download {preset.label}")
+            button.setObjectName("quietButton")
+            button.clicked.connect(lambda _checked=False, preset_id=preset.id: self._download(preset_id))
+            self.other_download_buttons[preset.id] = button
+            other_layout.addWidget(button)
+        other_layout.addStretch(1)
         page.layout().addWidget(self.model_status)
         page.layout().addWidget(self.download_button, 0, Qt.AlignmentFlag.AlignLeft)
+        page.layout().addWidget(self.other_downloads)
         page.layout().addStretch(1)
         self.stack.addWidget(self._scroll(page))
 
@@ -673,33 +686,68 @@ class SettingsWindow(QWidget):
             suffix = "  ·  on this PC" if ready.get(preset_id) else ""
             button.setText(f"{item.label}  ·  {item.download_size}{suffix}")
         selected_ready = ready.get(preset.id, False)
+        installed = [PRESETS[preset_id].label for preset_id, present in ready.items() if present]
         gpu = cuda_available()
         self.gpu_label.setText(
             "An NVIDIA GPU is available." if gpu else "No NVIDIA GPU was found. LinguaLive will use the CPU."
         )
+        show_other = False
+        for preset_id, button in self.other_download_buttons.items():
+            show = not ready.get(preset_id, False) and preset_id != preset.id
+            button.setVisible(show)
+            button.setEnabled(not self._downloading)
+            show_other = show_other or show
+        self.other_downloads.setVisible(show_other)
         if selected_ready:
-            self.model_status.setText(f"The {preset.label} model is downloaded and ready for offline use.")
-            self.download_button.setText("Downloaded")
+            missing = [PRESETS[preset_id].label for preset_id, present in ready.items() if not present]
+            if missing:
+                self.model_status.setText(
+                    f"{preset.label} is already on this PC, so that download is skipped. "
+                    f"You can still download {', '.join(missing)}."
+                )
+            else:
+                self.model_status.setText(f"{preset.label} is already on this PC. Nothing to download.")
+            self.download_button.setText("Already on this PC")
             self.download_button.setEnabled(False)
             self.notice.hide()
         else:
-            self.model_status.setText(
-                f"The {preset.label} model ({preset.download_size}) is not on this computer yet."
-            )
+            if installed:
+                self.model_status.setText(
+                    f"{', '.join(installed)} already on this PC. "
+                    f"Download {preset.label} if you want that size, or choose one that is already here."
+                )
+                self.notice_label.setText(
+                    f"{', '.join(installed)} is already installed. "
+                    f"Choose it, or download {preset.label}."
+                )
+            else:
+                self.model_status.setText(
+                    f"The {preset.label} model ({preset.download_size}) is not on this computer yet."
+                )
+                self.notice_label.setText(
+                    f"Download the {preset.label} speech model before the first session. "
+                    "It stays on this computer, and LinguaLive does not need a network after that."
+                )
             self.download_button.setText(f"Download {preset.label}")
             self.download_button.setEnabled(not self._downloading)
-            self.notice_label.setText(
-                f"Download the {preset.label} speech model before the first session. "
-                "It stays on this computer, and LinguaLive does not need a network after that."
-            )
             self.notice.show()
 
-    def _download(self) -> None:
+    def _download(self, preset_id: str | None = None) -> None:
         if self._downloading:
             return
-        preset = PRESETS[self._selected_preset()]
+        if not isinstance(preset_id, str):
+            preset_id = self._selected_preset()
+        from lingualive.pipeline.asr import preset_is_downloaded
+
+        preset = PRESETS[preset_id]
+        if preset_is_downloaded(preset.id):
+            self.set_status(f"{preset.label} is already on this PC. Download skipped.")
+            self._refresh_model_status()
+            return
         self._downloading = True
         self.download_button.setEnabled(False)
+        for button in self.other_download_buttons.values():
+            button.setEnabled(False)
         self.model_status.setText(
             f"Downloading the {preset.label} model. This can take a few minutes and only happens once."
         )

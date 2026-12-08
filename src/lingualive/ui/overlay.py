@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
-from PySide6.QtGui import QFont, QFontMetrics, QPen
+from PySide6.QtGui import QFont, QFontMetrics, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -122,6 +122,44 @@ def merge_caption_words(previous: list[str], incoming: list[str]) -> list[str]:
     return collapse_repeated_span(joined)
 
 
+def live_caption_words(stable: list[str], provisional: list[str]) -> list[str]:
+    """Locked words stay. The latest guess replaces only the unstable ending."""
+    if not provisional:
+        return list(stable)
+    old = [_word_key(word) for word in stable]
+    new = [_word_key(word) for word in provisional]
+    start = 0
+    for size in range(min(len(old), len(new)), 0, -1):
+        if old[-size:] == new[:size]:
+            start = size
+            break
+    return list(stable) + list(provisional[start:])
+
+
+def _gear_path(center: float = 14.0) -> QPainterPath:
+    """A toothed cog. A ring with spokes reads as a sun at this size."""
+    import math
+
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.OddEvenFill)
+    teeth = 6
+    outer = 9.0
+    inner = 6.2
+    points: list[tuple[float, float]] = []
+    for tooth in range(teeth):
+        base = (tooth / teeth) * math.tau - math.pi / 2
+        span = math.tau / teeth
+        for fraction, radius in ((0.08, inner), (0.28, outer), (0.72, outer), (0.92, inner)):
+            angle = base + fraction * span
+            points.append((center + math.cos(angle) * radius, center + math.sin(angle) * radius))
+    path.moveTo(points[0][0], points[0][1])
+    for x, y in points[1:]:
+        path.lineTo(x, y)
+    path.closeSubpath()
+    path.addEllipse(center - 2.3, center - 2.3, 4.6, 4.6)
+    return path
+
+
 class IconButton(QPushButton):
     """Small close or settings control drawn to match the caption card."""
 
@@ -153,18 +191,9 @@ class IconButton(QPushButton):
             painter.drawLine(9, 9, 19, 19)
             painter.drawLine(19, 9, 9, 19)
         else:
-            import math
-
-            center = 14
-            painter.drawEllipse(center - 4, center - 4, 8, 8)
-            for step in range(8):
-                angle = step * math.pi / 4
-                painter.drawLine(
-                    int(center + math.cos(angle) * 6),
-                    int(center + math.sin(angle) * 6),
-                    int(center + math.cos(angle) * 10),
-                    int(center + math.sin(angle) * 10),
-                )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(CREAM))
+            painter.drawPath(_gear_path())
         painter.end()
 
 
@@ -184,6 +213,7 @@ class Overlay(QWidget):
         self._mode = "hidden"
         self._caption_source = ""
         self._stable_words: list[str] = []
+        self._live_words: list[str] = []
         self._locked_lines: list[str] = []
         self._line_width = 0
         self.setWindowTitle("LinguaLive captions")
@@ -299,6 +329,7 @@ class Overlay(QWidget):
         self._mode = "hidden"
         self._caption_source = ""
         self._stable_words = []
+        self._live_words = []
         self._locked_lines = []
         self.committed.clear()
         self.committed.setAccessibleName("Live English subtitles")
@@ -516,7 +547,7 @@ class Overlay(QWidget):
         self._size_caption_label()
 
     def _default_height(self) -> int:
-        text_height = QFontMetrics(self._caption_font()).lineSpacing() * 2
+        text_height = QFontMetrics(self._caption_font()).lineSpacing() * 2 + 8
         return 10 + 28 + 6 + text_height + 12
 
     def _size_caption_label(self) -> None:
@@ -524,10 +555,10 @@ class Overlay(QWidget):
         self.committed.setFixedHeight(text_height)
 
     def _enqueue_caption(self, text: str) -> None:
-        """Put new words on screen the moment this pass has them."""
+        """Add words onto the line. A word that has been shown stays shown."""
         incoming = text.split()
         if not self._line_width:
-            self._line_width = max(280, self.width() - 48)
+            self._line_width = self._caption_line_width()
         if not incoming and not self._stable_words:
             return
         merged = merge_caption_words(self._stable_words, incoming)
@@ -553,7 +584,7 @@ class Overlay(QWidget):
         if not words:
             return
         metrics = QFontMetrics(self._caption_font())
-        width = max(280, self._line_width or self.width() - 48)
+        width = self._caption_line_width()
         if not self._locked_lines:
             self._locked_lines = [""]
         for word in words:
@@ -565,22 +596,25 @@ class Overlay(QWidget):
             self._stable_words.append(word)
 
     def _visible_lines(self) -> str:
-        # Two lines stay on screen. The top line leaves only after both are full
-        # and another word starts a third line.
-        capacity = self._line_capacity()
+        # Show only the lines that fit, so a word is never sliced by the box.
+        # The newest line stays. An older line leaves once the box is full.
         lines = [line for line in self._locked_lines if line]
-        return "\n".join(lines[-capacity:])
+        return "\n".join(lines[-self._line_capacity() :])
+
+    def _caption_line_width(self) -> int:
+        # Margins are 48px. Extra slack keeps the last glyph inside the card.
+        return max(280, self.width() - 72)
 
     def _line_capacity(self) -> int:
         spacing = max(1, QFontMetrics(self._caption_font()).lineSpacing())
         height = self.committed.height() or spacing * 2
-        return max(2, height // spacing)
+        return max(1, (height + 2) // spacing)
 
     def _fit_current_caption(self) -> None:
         self._size_caption_label()
         if self._mode != "caption" or not self._stable_words:
             return
-        width = max(280, self.width() - 48)
+        width = self._caption_line_width()
         if not self._line_width or abs(width - self._line_width) <= 8:
             return
         kept = list(self._stable_words)

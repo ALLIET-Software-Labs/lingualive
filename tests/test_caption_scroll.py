@@ -64,3 +64,9 @@ def test_a_stuttered_phrase_is_kept_once():
     kept = [word.text for word in drop_stutter(tartar)]
     assert kept.count("Tartar") == 1
     assert "and" in kept and "more" in kept
+
+
+def test_words_already_on_screen_stay_when_the_next_guess_is_different():
+    shown = ["hola", "amigo", "again"]
+    merged = merge_caption_words(shown, ["goodbye", "friend"])
+    assert merged[:3] == ["hola", "amigo", "again"]
